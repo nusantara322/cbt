@@ -122,7 +122,7 @@ function session_(token, role) {
 
 function withLock_(fn) {
   const lock = LockService.getScriptLock();
-  lock.waitLock(20000);
+  lock.waitLock(30000); // Naikkan dari 20000 ke batas maksimal 30 detik
   try { return fn(); } finally { lock.releaseLock(); }
 }
 
@@ -339,19 +339,22 @@ function getExams_(req) {
 
 function startExam_(req) {
   const u = session_(req.token, 'siswa');
+  // Baca data ujian dari cache DI LUAR lock agar tidak membuat antrean
+  const row = examRows_().find(function (r) { return str_(r.idujian) === str_(req.idUjian); });
+  if (!row || !same_(row.namasekolah, u.sekolah)) throw new Error('Ujian tidak ditemukan.');
+  const ex = examFull_(row);
+  if (ex.state === 'Nonaktif') throw new Error('Ujian sedang dinonaktifkan oleh admin.');
+  if (ex.state === 'Terjadwal') throw new Error('Ujian belum dibuka. Jadwal mulai: ' + fmtSched_(ex.mulaiMs) + ' ' + TZ_LABEL + '.');
+
   return withLock_(function () {
-    const row = examRows_().find(function (r) { return str_(r.idujian) === str_(req.idUjian); });
-    if (!row || !same_(row.namasekolah, u.sekolah)) throw new Error('Ujian tidak ditemukan.');
-    const ex = examFull_(row), sh = logSheet_();
-    if (ex.state === 'Nonaktif') throw new Error('Ujian sedang dinonaktifkan oleh admin.');
-    if (ex.state === 'Terjadwal') throw new Error('Ujian belum dibuka. Jadwal mulai: ' + fmtSched_(ex.mulaiMs) + ' ' + TZ_LABEL + '.');
+    const sh = logSheet_();
     let lg = findLog_(sh, ex.id, u.nomor);
     const now = new Date();
-    if (!lg) {                                                                // sesi baru: cek jadwal tutup dan token
+    if (!lg) {
       if (ex.state === 'Selesai') throw new Error('Waktu ujian sudah ditutup.');
       if (!kelasMatch_(ex.kelas, u.kelas)) throw new Error('Ujian ini bukan untuk kelas Anda.');
       if (ex.token) {
-        if (!str_(req.tokenUjian)) throw new Error('Token ujian diperlukan.');   // kosong: bukan tebakan, tidak dihitung
+        if (!str_(req.tokenUjian)) throw new Error('Token ujian diperlukan.');
         const tk = 'tok_' + u.nomor;
         throttle_(tk);
         if (!same_(ex.token, req.tokenUjian)) { fail_(tk); throw new Error('Token ujian salah.'); }
@@ -359,20 +362,28 @@ function startExam_(req) {
       }
       const cap = ex.selesaiMs === null ? Infinity : ex.selesaiMs;
       const end = new Date(Math.min(now.getTime() + ex.durasi * 60000, cap));
-      sh.appendRow([ex.id, u.sekolah, u.nomor, u.nama, u.kelas, now, end, 0, 'Sedang Mengerjakan', '', now, '']);
-      sh.getRange(sh.getLastRow(), L.NO + 1).setNumberFormat('@').setValue(u.nomor);   // simpan sebagai teks
-      lg = findLog_(sh, ex.id, u.nomor);
-    }                                                                         // melanjutkan sesi (refresh/buka kunci): tanpa token lagi
+      const newVals = [ex.id, u.sekolah, u.nomor, u.nama, u.kelas, now, end, 0, 'Sedang Mengerjakan', '', now, '', 0];
+      sh.appendRow(newVals);
+      const newRow = sh.getLastRow();
+      sh.getRange(newRow, L.NO + 1).setNumberFormat('@').setValue(u.nomor);
+      // Simpan posisi baris ke cache langsung tanpa membaca ulang seluruh sheet
+      CacheService.getScriptCache().put('row_' + ex.id + '_' + u.nomor, String(newRow), 21600);
+      lg = { row: newRow, vals: newVals };
+    } else {
+      sh.getRange(lg.row, L.SEEN + 1).setValue(now);
+    }
+
     const st = logState_(lg.vals, ex.selesaiMs);
     let status = st.status;
     if (status === 'Sedang Mengerjakan' && st.remainingSec <= 0) {
       status = 'Selesai (Waktu Habis)';
       sh.getRange(lg.row, L.STATUS + 1).setValue(status);
     }
-    sh.getRange(lg.row, L.SEEN + 1).setValue(now);
-    const res = { ok: true, status: status, violations: st.violations, remainingSec: st.remainingSec,
-      batas: ex.batas, exam: { id: ex.id, nama: ex.nama, sekolah: ex.sekolah, durasi: ex.durasi } };
-    if (status === 'Sedang Mengerjakan') res.link = normalizeFormUrl_(ex.link);   // link hanya untuk sesi aktif
+    const res = {
+      ok: true, status: status, violations: st.violations, remainingSec: st.remainingSec,
+      batas: ex.batas, exam: { id: ex.id, nama: ex.nama, sekolah: ex.sekolah, durasi: ex.durasi }
+    };
+    if (status === 'Sedang Mengerjakan') res.link = normalizeFormUrl_(ex.link);
     return res;
   });
 }
