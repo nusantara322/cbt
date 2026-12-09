@@ -1,34 +1,14 @@
 /**
  * CBT NUSANTARA - Backend (Google Apps Script Web App)
- * ------------------------------------------------------------------
- * Deploy: Extensions > Apps Script > Deploy > New deployment > Web app
- *   Execute as : Me
- *   Who has access : Anyone
- * Salin URL ".../exec" ke konstanta API_URL di index.html.
- *
- * Sheet yang dipakai (nama harus sama persis):
- *   "Siswa"            : Nama Sekolah | Nama siswa | Nomor peserta | Kelas | Password
- *   "Guru / Admin"     : Nama Sekolah | Nama Guru | Username / NIP | Password
- *   "Pengaturan Ujian" : ID Ujian | Nama Sekolah | Nama Ujian | Link Google Form |
- *                        Batas Pelanggaran | Durasi (Menit) | Status (Aktif/Nonaktif)
- *   Kolom tambahan (dibuat otomatis saat admin menyimpan ujian, boleh juga ditambah manual):
- *                        Jadwal Mulai | Jadwal Selesai | Token | Kelas   (format jadwal: yyyy-MM-dd HH:mm;
- *                        Kelas: kosong = semua kelas; contoh "11", "XI IPA", "XI IPA 1, XI IPA 2")
- *   "Log Ujian"        : dibuat otomatis oleh script ini
- *
- * Catatan:
- *  - Kolom "Nama Sekolah" di sheet Guru boleh diisi SEMUA agar guru bisa
- *    mengelola semua sekolah. Selain itu, guru hanya melihat sekolahnya sendiri.
- *  - Password boleh teks biasa, atau hash dengan awalan "sha256:" (hex SHA-256).
- *  - Link Google Form tidak pernah dikirim ke browser sebelum siswa login.
+ * Optimasi 200+ Siswa Serentak (Tanpa Antrean Lock Global & Tanpa Heartbeat)
  */
 
 const SS_ID = '1aYsogguasQCUQwNbbsHNS6ASU3calR6_XdZvxMxSHTQ';
 const SH = { SISWA: 'Siswa', ADMIN: 'Guru / Admin', EXAM: 'Pengaturan Ujian', LOG: 'Log Ujian' };
-const TZ = 'Asia/Jakarta', TZ_LABEL = 'WIB';   // WITA: 'Asia/Makassar', WIT: 'Asia/Jayapura'. Semua jadwal memakai zona waktu ini.
-const SESSION_TTL = 6 * 60 * 60;   // detik (maksimum CacheService = 21600)
-const MAX_FAIL = 5;                // gagal login sebelum diblok sementara
-const FAIL_WINDOW = 300;           // detik
+const TZ = 'Asia/Jakarta', TZ_LABEL = 'WIB';
+const SESSION_TTL = 6 * 60 * 60;   // 6 jam
+const MAX_FAIL = 5;
+const FAIL_WINDOW = 300;
 
 const LOG_HEADERS = ['ID Ujian', 'Nama Sekolah', 'Nomor Peserta', 'Nama Siswa', 'Kelas', 'Mulai',
   'Batas Selesai', 'Pelanggaran', 'Status', 'Pelanggaran Terakhir', 'Terakhir Aktif', 'Riwayat', 'Tambahan (menit)'];
@@ -55,7 +35,7 @@ function doPost(e) {
 }
 
 const ACTIONS = {
-  loginSiswa: loginSiswa_, getExams: getExams_, startExam: startExam_, heartbeat: heartbeat_,
+  loginSiswa: loginSiswa_, getExams: getExams_, startExam: startExam_, checkStatus: checkStatus_,
   violation: violation_, finish: finish_,
   loginAdmin: loginAdmin_, adminMeta: adminMeta_, adminGetExams: adminGetExams_,
   adminSaveExam: adminSaveExam_, adminDeleteExam: adminDeleteExam_,
@@ -68,7 +48,7 @@ function out_(o) {
   return ContentService.createTextOutput(JSON.stringify(o)).setMimeType(ContentService.MimeType.JSON);
 }
 let _ss = null;
-function ss_() { return _ss || (_ss = SpreadsheetApp.openById(SS_ID)); }   // dibuka sekali per eksekusi
+function ss_() { return _ss || (_ss = SpreadsheetApp.openById(SS_ID)); }
 function norm_(s) { return String(s).toLowerCase().replace(/[^a-z0-9]/g, ''); }
 function str_(v) { return String(v === undefined || v === null ? '' : v).trim(); }
 function same_(a, b) { return str_(a).toLowerCase() === str_(b).toLowerCase(); }
@@ -120,14 +100,53 @@ function session_(token, role) {
   return s;
 }
 
-function withLock_(fn) {
+function withAdminLock_(fn) {
   const lock = LockService.getScriptLock();
-  lock.waitLock(30000); // Naikkan dari 20000 ke batas maksimal 30 detik
+  lock.waitLock(25000);
   try { return fn(); } finally { lock.releaseLock(); }
 }
 
+/* ===================== CACHE DATA SISWA (UNTUK 200+ LOGIN SERENTAK) ===================== */
 
-/* Sheet "Pengaturan Ujian": cocokkan header secara longgar (mis. "Status" = "Status (Aktif/Nonaktif)") */
+function findSiswaFast_(sekolah, no) {
+  const c = CacheService.getScriptCache();
+  const skKey = str_(sekolah).toLowerCase() + '|' + str_(no);
+  const n = Number(c.get('sidx_n') || 0);
+  if (n > 0) {
+    const keys = [];
+    for (let i = 0; i < n; i++) keys.push('sidx_' + i);
+    const parts = c.getAll(keys);
+    let raw = '', ok = true;
+    for (let i = 0; i < n; i++) {
+      if (!parts['sidx_' + i]) { ok = false; break; }
+      raw += parts['sidx_' + i];
+    }
+    if (ok && raw) {
+      const map = JSON.parse(raw);
+      if (map[skKey]) {
+        const hit = map[skKey];
+        return { namasiswa: hit[0], kelas: hit[1], namasekolah: hit[2], password: hit[3] };
+      }
+    }
+  }
+  const rows = table_(SH.SISWA).rows;
+  const map = {};
+  rows.forEach(function (r) {
+    const sk = str_(r.namasekolah), np = str_(r.nomorpeserta);
+    if (sk && np) map[sk.toLowerCase() + '|' + np] = [str_(r.namasiswa), str_(r.kelas), sk, str_(r.password)];
+  });
+  try {
+    const json = JSON.stringify(map), CHUNK = 85000, total = Math.ceil(json.length / CHUNK);
+    const batch = { sidx_n: String(total) };
+    for (let i = 0; i < total; i++) batch['sidx_' + i] = json.slice(i * CHUNK, (i + 1) * CHUNK);
+    c.putAll(batch, 300);
+  } catch (e) { }
+  const hit = map[skKey];
+  return hit ? { namasiswa: hit[0], kelas: hit[1], namasekolah: hit[2], password: hit[3] } : null;
+}
+
+/* ===================== PENGATURAN UJIAN ===================== */
+
 function canonExamHeader_(h) {
   if (/^id/.test(h)) return 'idujian';
   if (h.indexOf('sekolah') > -1 && h.indexOf('jadwal') < 0) return 'namasekolah';
@@ -156,36 +175,31 @@ function examTable_() {
   return t;
 }
 
-
-/* Cache daftar ujian 30 dtk: pembacaan siswa tidak perlu membuka spreadsheet. Dibuang saat admin menyimpan. */
-const EXAM_CACHE_TTL = 30;
+const EXAM_CACHE_TTL = 45;
 function examRows_() {
   const c = CacheService.getScriptCache(), hit = c.get('exams');
   if (hit) return JSON.parse(hit);
   const rows = examTable_().rows;
-  try { c.put('exams', JSON.stringify(rows), EXAM_CACHE_TTL); } catch (e) { /* terlalu besar: abaikan */ }
+  try { c.put('exams', JSON.stringify(rows), EXAM_CACHE_TTL); } catch (e) { }
   return rows;
 }
 function bustExams_() { CacheService.getScriptCache().remove('exams'); }
 
-/* ---- konversi baris sheet "Pengaturan Ujian" ---- */
 function isActive_(o) { return str_(o.statusaktifnonaktif).toLowerCase() === 'aktif'; }
 function tzOffsetMs_() {
-  const z = Utilities.formatDate(new Date(), TZ, 'Z');                 // mis. +0700
+  const z = Utilities.formatDate(new Date(), TZ, 'Z');
   return (z.charAt(0) === '-' ? -1 : 1) * (parseInt(z.slice(1, 3), 10) * 60 + parseInt(z.slice(3, 5), 10)) * 60000;
 }
-/* Jadwal boleh berupa teks "yyyy-MM-dd HH:mm" (dibaca dalam TZ) atau sel tanggal bawaan Google Sheets. */
 function parseSched_(v) {
   if (v === '' || v === null || v === undefined) return null;
   if (Object.prototype.toString.call(v) === '[object Date]') { const t = v.getTime(); return isNaN(t) ? null : t; }
   const x = String(v).trim();
-  if (/Z$/.test(x)) { const t = Date.parse(x); return isNaN(t) ? null : t; }          // tanggal dari cache (ISO UTC)
+  if (/Z$/.test(x)) { const t = Date.parse(x); return isNaN(t) ? null : t; }
   const m = x.match(/^(\d{4})-(\d{2})-(\d{2})[ T](\d{1,2}):(\d{2})/);
   return m ? Date.UTC(+m[1], +m[2] - 1, +m[3], +m[4], +m[5]) - tzOffsetMs_() : null;
 }
 function fmtSched_(ms) { return ms === null || ms === undefined ? '' : Utilities.formatDate(new Date(ms), TZ, 'yyyy-MM-dd HH:mm'); }
 
-/* Nonaktif | Aktif (tanpa jadwal) | Terjadwal (belum buka) | Berlangsung | Selesai (jadwal tutup terlewati) */
 function examState_(o, now) {
   if (!isActive_(o)) return 'Nonaktif';
   const a = parseSched_(o.jadwalmulai), b = parseSched_(o.jadwalselesai);
@@ -200,20 +214,19 @@ function examPublic_(o) {
     id: str_(o.idujian), sekolah: str_(o.namasekolah), nama: str_(o.namaujian),
     batas: Number(o.bataspelanggaran) || 3, durasi: Number(o.durasimenit) || 60,
     status: isActive_(o) ? 'Aktif' : 'Nonaktif', state: examState_(o, Date.now()),
-    mulaiMs: a, selesaiMs: b, perluToken: str_(o.token) !== '', kelas: str_(o.kelas)            // token itu sendiri tidak pernah dikirim ke siswa
+    mulaiMs: a, selesaiMs: b, perluToken: str_(o.token) !== '', kelas: str_(o.kelas)
   };
 }
-
 function examFull_(o) {
   const e = examPublic_(o);
   e.link = str_(o.linkgoogleform); e.token = str_(o.token);
-  e.mulai = fmtSched_(e.mulaiMs).replace(' ', 'T'); e.selesai = fmtSched_(e.selesaiMs).replace(' ', 'T');   // untuk input datetime-local
+  e.mulai = fmtSched_(e.mulaiMs).replace(' ', 'T'); e.selesai = fmtSched_(e.selesaiMs).replace(' ', 'T');
   return e;
 }
 
 function normalizeFormUrl_(raw) {
   let u = str_(raw);
-  const m = u.match(/src\s*=\s*["']([^"']+)["']/i);       // jika yang ditempel kode <iframe>
+  const m = u.match(/src\s*=\s*["']([^"']+)["']/i);
   if (m) u = m[1];
   u = u.replace(/&amp;/g, '&');
   if (!/^https:\/\/(docs\.google\.com\/forms\/|forms\.gle\/)/i.test(u))
@@ -222,13 +235,12 @@ function normalizeFormUrl_(raw) {
   return u;
 }
 
-/* Kelas: "11", "XI", "11 IPA", "XI IPA 1" dianggap setara; boleh banyak, dipisah koma. Kosong = semua kelas. */
 const ROMAN_ = { I: 1, II: 2, III: 3, IV: 4, V: 5, VI: 6, VII: 7, VIII: 8, IX: 9, X: 10, XI: 11, XII: 12, XIII: 13 };
 function kelasTokens_(v) {
   const t = String(v === undefined || v === null ? '' : v).toUpperCase()
-    .replace(/(\d)([A-Z])/g, '$1 $2').replace(/([A-Z])(\d)/g, '$1 $2')       // "11A" -> "11 A"
+    .replace(/(\d)([A-Z])/g, '$1 $2').replace(/([A-Z])(\d)/g, '$1 $2')
     .replace(/[^A-Z0-9]+/g, ' ').trim().split(' ').filter(Boolean);
-  if (t.length && ROMAN_[t[0]]) t[0] = String(ROMAN_[t[0]]);                  // "XI" -> "11"
+  if (t.length && ROMAN_[t[0]]) t[0] = String(ROMAN_[t[0]]);
   return t;
 }
 function kelasMatch_(examKelas, siswaKelas) {
@@ -238,7 +250,6 @@ function kelasMatch_(examKelas, siswaKelas) {
   return entries.some(function (en) { return en.length <= sk.length && en.every(function (tok, i) { return tok === sk[i]; }); });
 }
 
-/* Daftar sekolah dan kelas dari sheet Siswa (cache 2 menit) */
 function siswaMeta_() {
   const cache = CacheService.getScriptCache(), hit = cache.get('siswaMeta');
   if (hit) return JSON.parse(hit);
@@ -250,7 +261,7 @@ function siswaMeta_() {
   });
   const meta = { schools: Object.keys(sc).sort(), kelas: {} };
   Object.keys(kl).forEach(function (sk) { meta.kelas[sk] = Object.keys(kl[sk]).sort(); });
-  try { cache.put('siswaMeta', JSON.stringify(meta), 120); } catch (e) { /* abaikan */ }
+  try { cache.put('siswaMeta', JSON.stringify(meta), 300); } catch (e) { }
   return meta;
 }
 function schools_() { return siswaMeta_().schools; }
@@ -266,12 +277,20 @@ function logSheet_() {
     sh.getRange(1, 1, 1, LOG_HEADERS.length).setFontWeight('bold').setBackground('#E0E7FF');
   } else {
     const c = CacheService.getScriptCache();
-    if (!c.get('logHdrOk')) {                                              // sheet lama: tambahkan kolom yang baru
+    if (!c.get('logHdrOk')) {
       LOG_HEADERS.forEach(function (h, i) { if (!str_(sh.getRange(1, i + 1).getValue())) sh.getRange(1, i + 1).setValue(h); });
       c.put('logHdrOk', '1', 21600);
     }
   }
   return sh;
+}
+
+function stateKey_(idUjian, no) { return 'xst_' + idUjian + '_' + no; }
+
+function saveExamCache_(idUjian, no, obj) {
+  try {
+    CacheService.getScriptCache().put(stateKey_(idUjian, no), JSON.stringify(obj), SESSION_TTL);
+  } catch (e) { }
 }
 
 function findLog_(sh, idUjian, no) {
@@ -287,12 +306,14 @@ function findLog_(sh, idUjian, no) {
   return null;
 }
 
-function stamp_() { return Utilities.formatDate(new Date(), 'Asia/Jakarta', 'dd/MM HH:mm:ss'); }
-function effEnd_(vals, selesaiMs) {
-  let end = new Date(vals[L.END]).getTime();
-  const extra = Number(vals[L.EXTRA]) || 0;
-  if (!extra && selesaiMs !== null && selesaiMs !== undefined && selesaiMs < end) end = selesaiMs;   // jadwal tutup menghentikan peserta; peserta dengan tambahan waktu dikecualikan
+function stamp_() { return Utilities.formatDate(new Date(), TZ, 'dd/MM HH:mm:ss'); }
+function effEndMs_(endMs, extra, selesaiMs) {
+  let end = endMs;
+  if (!extra && selesaiMs !== null && selesaiMs !== undefined && selesaiMs < end) end = selesaiMs;
   return end;
+}
+function effEnd_(vals, selesaiMs) {
+  return effEndMs_(new Date(vals[L.END]).getTime(), Number(vals[L.EXTRA]) || 0, selesaiMs);
 }
 function logState_(vals, selesaiMs) {
   return {
@@ -301,14 +322,31 @@ function logState_(vals, selesaiMs) {
   };
 }
 
+function getStudentExamState_(idUjian, no, selesaiMs) {
+  const c = CacheService.getScriptCache();
+  const raw = c.get(stateKey_(idUjian, no));
+  if (raw) {
+    const st = JSON.parse(raw);
+    const rem = Math.max(0, Math.floor((effEndMs_(st.endMs, st.extra || 0, selesaiMs) - Date.now()) / 1000));
+    return { status: st.status, violations: st.vio || 0, remainingSec: rem, endMs: st.endMs, extra: st.extra || 0 };
+  }
+  const lg = findLog_(logSheet_(), idUjian, no);
+  if (!lg) return null;
+  const ls = logState_(lg.vals, selesaiMs);
+  const obj = {
+    status: ls.status, vio: ls.violations,
+    endMs: new Date(lg.vals[L.END]).getTime(), extra: Number(lg.vals[L.EXTRA]) || 0
+  };
+  saveExamCache_(idUjian, no, obj);
+  return { status: ls.status, violations: ls.violations, remainingSec: ls.remainingSec, endMs: obj.endMs, extra: obj.extra };
+}
+
 /* ===================== SISWA ===================== */
 
 function loginSiswa_(req) {
   const sekolah = str_(req.sekolah), no = str_(req.nomor), key = 's_' + no;
   throttle_(key);
-  const s = table_(SH.SISWA).rows.find(function (r) {
-    return same_(r.namasekolah, sekolah) && str_(r.nomorpeserta) === no;
-  });
+  const s = findSiswaFast_(sekolah, no);
   if (!s || !passOk_(s.password, req.password)) { fail_(key); throw new Error('Nomor peserta atau password salah.'); }
   clearFail_(key);
   const user = { role: 'siswa', nama: str_(s.namasiswa), kelas: str_(s.kelas), sekolah: str_(s.namasekolah), nomor: no };
@@ -320,10 +358,10 @@ function examsForStudent_(u) {
   examRows_().forEach(function (r) {
     if (!same_(r.namasekolah, u.sekolah) || !isActive_(r) || !kelasMatch_(r.kelas, u.kelas)) return;
     const e = examPublic_(r);
-    if (e.state === 'Selesai') {                                              // jadwal tutup: tampil hanya bagi peserta yang diberi tambahan waktu
+    if (e.state === 'Selesai') {
       if (c.get('ext_' + e.id + '_' + u.nomor)) {
-        const lg = findLog_(logSheet_(), e.id, u.nomor);
-        if (lg && str_(lg.vals[L.STATUS]) === 'Sedang Mengerjakan' && logState_(lg.vals, e.selesaiMs).remainingSec > 0) { e.lanjut = true; e.state = 'Berlangsung'; out.push(e); }
+        const st = getStudentExamState_(e.id, u.nomor, e.selesaiMs);
+        if (st && st.status === 'Sedang Mengerjakan' && st.remainingSec > 0) { e.lanjut = true; e.state = 'Berlangsung'; out.push(e); }
       }
       return;
     }
@@ -337,130 +375,128 @@ function getExams_(req) {
   return { ok: true, exams: examsForStudent_(u), serverNow: Date.now(), tz: TZ, tzLabel: TZ_LABEL };
 }
 
+/* Tanpa antrean lock global: 200+ siswa langsung masuk ujian */
 function startExam_(req) {
   const u = session_(req.token, 'siswa');
-  // Baca data ujian dari cache DI LUAR lock agar tidak membuat antrean
   const row = examRows_().find(function (r) { return str_(r.idujian) === str_(req.idUjian); });
   if (!row || !same_(row.namasekolah, u.sekolah)) throw new Error('Ujian tidak ditemukan.');
   const ex = examFull_(row);
   if (ex.state === 'Nonaktif') throw new Error('Ujian sedang dinonaktifkan oleh admin.');
   if (ex.state === 'Terjadwal') throw new Error('Ujian belum dibuka. Jadwal mulai: ' + fmtSched_(ex.mulaiMs) + ' ' + TZ_LABEL + '.');
 
-  return withLock_(function () {
-    const sh = logSheet_();
-    let lg = findLog_(sh, ex.id, u.nomor);
-    const now = new Date();
-    if (!lg) {
-      if (ex.state === 'Selesai') throw new Error('Waktu ujian sudah ditutup.');
-      if (!kelasMatch_(ex.kelas, u.kelas)) throw new Error('Ujian ini bukan untuk kelas Anda.');
-      if (ex.token) {
-        if (!str_(req.tokenUjian)) throw new Error('Token ujian diperlukan.');
-        const tk = 'tok_' + u.nomor;
-        throttle_(tk);
-        if (!same_(ex.token, req.tokenUjian)) { fail_(tk); throw new Error('Token ujian salah.'); }
-        clearFail_(tk);
-      }
+  const c = CacheService.getScriptCache();
+  let st = getStudentExamState_(ex.id, u.nomor, ex.selesaiMs);
+
+  if (!st) {
+    if (ex.state === 'Selesai') throw new Error('Waktu ujian sudah ditutup.');
+    if (!kelasMatch_(ex.kelas, u.kelas)) throw new Error('Ujian ini bukan untuk kelas Anda.');
+    if (ex.token) {
+      if (!str_(req.tokenUjian)) throw new Error('Token ujian diperlukan.');
+      const tk = 'tok_' + u.nomor;
+      throttle_(tk);
+      if (!same_(ex.token, req.tokenUjian)) { fail_(tk); throw new Error('Token ujian salah.'); }
+      clearFail_(tk);
+    }
+
+    const initKey = 'init_' + ex.id + '_' + u.nomor;
+    if (c.get(initKey)) {
+      Utilities.sleep(350);
+      st = getStudentExamState_(ex.id, u.nomor, ex.selesaiMs);
+    }
+    if (!st) {
+      c.put(initKey, '1', 15);
+      const now = new Date();
       const cap = ex.selesaiMs === null ? Infinity : ex.selesaiMs;
-      const end = new Date(Math.min(now.getTime() + ex.durasi * 60000, cap));
-      const newVals = [ex.id, u.sekolah, u.nomor, u.nama, u.kelas, now, end, 0, 'Sedang Mengerjakan', '', now, '', 0];
-      sh.appendRow(newVals);
-      const newRow = sh.getLastRow();
-      sh.getRange(newRow, L.NO + 1).setNumberFormat('@').setValue(u.nomor);
-      // Simpan posisi baris ke cache langsung tanpa membaca ulang seluruh sheet
-      CacheService.getScriptCache().put('row_' + ex.id + '_' + u.nomor, String(newRow), 21600);
-      lg = { row: newRow, vals: newVals };
-    } else {
-      sh.getRange(lg.row, L.SEEN + 1).setValue(now);
+      const endMs = Math.min(now.getTime() + ex.durasi * 60000, cap);
+      const end = new Date(endMs);
+      const sh = logSheet_();
+      // Kolom Terakhir Aktif (indeks 10) dibiarkan kosong ('') - tidak pernah ditulis ulang
+      sh.appendRow([ex.id, u.sekolah, "'" + u.nomor, u.nama, u.kelas, now, end, 0, 'Sedang Mengerjakan', '', '', '', 0]);
+      const obj = { status: 'Sedang Mengerjakan', vio: 0, endMs: endMs, extra: 0 };
+      saveExamCache_(ex.id, u.nomor, obj);
+      st = { status: 'Sedang Mengerjakan', violations: 0, remainingSec: Math.max(0, Math.floor((endMs - Date.now()) / 1000)), endMs: endMs, extra: 0 };
     }
+  }
 
-    const st = logState_(lg.vals, ex.selesaiMs);
-    let status = st.status;
-    if (status === 'Sedang Mengerjakan' && st.remainingSec <= 0) {
-      status = 'Selesai (Waktu Habis)';
-      sh.getRange(lg.row, L.STATUS + 1).setValue(status);
-    }
-    const res = {
-      ok: true, status: status, violations: st.violations, remainingSec: st.remainingSec,
-      batas: ex.batas, exam: { id: ex.id, nama: ex.nama, sekolah: ex.sekolah, durasi: ex.durasi }
-    };
-    if (status === 'Sedang Mengerjakan') res.link = normalizeFormUrl_(ex.link);
-    return res;
-  });
+  let status = st.status;
+  if (status === 'Sedang Mengerjakan' && st.remainingSec <= 0) {
+    status = 'Selesai (Waktu Habis)';
+    saveExamCache_(ex.id, u.nomor, { status: status, vio: st.violations, endMs: st.endMs, extra: st.extra });
+    const lg = findLog_(logSheet_(), ex.id, u.nomor);
+    if (lg) logSheet_().getRange(lg.row, L.STATUS + 1).setValue(status);
+  }
+
+  const res = {
+    ok: true, status: status, violations: st.violations, remainingSec: st.remainingSec,
+    batas: ex.batas, exam: { id: ex.id, nama: ex.nama, sekolah: ex.sekolah, durasi: ex.durasi }
+  };
+  if (status === 'Sedang Mengerjakan') res.link = normalizeFormUrl_(ex.link);
+  return res;
 }
 
-function heartbeat_(req) {
+/* Cek status manual (hanya dipakai saat siswa terkunci / waktu habis menekan tombol cek) */
+function checkStatus_(req) {
   const u = session_(req.token, 'siswa');
-  const row = examRows_().find(function (r) { return str_(r.idujian) === str_(req.idUjian); });
-  const sh = logSheet_(), lg = findLog_(sh, str_(req.idUjian), u.nomor);
-  if (!row || !lg) throw new Error('Sesi ujian tidak ditemukan.');
-  const ex = examPublic_(row), vio = Number(lg.vals[L.VIO]) || 0, status = str_(lg.vals[L.STATUS]);
-  const st = logState_(lg.vals, ex.selesaiMs), client = Number(req.clientViolations) || 0;
-  if (status === 'Sedang Mengerjakan' && (client > vio || st.remainingSec <= 0)) return heartbeatWrite_(req, u);   // perlu menulis: pakai lock
-  sh.getRange(lg.row, L.SEEN + 1).setValue(new Date());
-  return { ok: true, status: status, violations: vio, remainingSec: st.remainingSec, batas: ex.batas, examActive: ex.status === 'Aktif' };
-}
-
-function heartbeatWrite_(req, u) {
-  return withLock_(function () {
-    const row = examRows_().find(function (r) { return str_(r.idujian) === str_(req.idUjian); });
-    const sh = logSheet_(), lg = findLog_(sh, str_(req.idUjian), u.nomor);
-    if (!row || !lg) throw new Error('Sesi ujian tidak ditemukan.');
-    const ex = examPublic_(row);
-    let vio = Number(lg.vals[L.VIO]) || 0, status = str_(lg.vals[L.STATUS]);
-    const client = Number(req.clientViolations) || 0;           // sinkron jika sempat offline
-    if (status === 'Sedang Mengerjakan' && client > vio) {
-      vio = client;
-      sh.getRange(lg.row, L.VIO + 1).setValue(vio);
-      if (vio >= ex.batas) { status = 'Terkunci'; sh.getRange(lg.row, L.STATUS + 1).setValue(status); }
-    }
-    const st = logState_(lg.vals, ex.selesaiMs);
-    if (status === 'Sedang Mengerjakan' && st.remainingSec <= 0) {
-      status = 'Selesai (Waktu Habis)'; sh.getRange(lg.row, L.STATUS + 1).setValue(status);
-    }
-    sh.getRange(lg.row, L.SEEN + 1).setValue(new Date());
-    return { ok: true, status: status, violations: vio, remainingSec: st.remainingSec,
-      batas: ex.batas, examActive: ex.status === 'Aktif' };
-  });
+  const idUjian = str_(req.idUjian);
+  const row = examRows_().find(function (r) { return str_(r.idujian) === idUjian; });
+  if (!row) throw new Error('Sesi ujian tidak ditemukan.');
+  const ex = examPublic_(row);
+  const st = getStudentExamState_(idUjian, u.nomor, ex.selesaiMs);
+  if (!st) throw new Error('Sesi ujian tidak ditemukan.');
+  return {
+    ok: true, status: st.status, violations: st.violations,
+    remainingSec: st.remainingSec, batas: ex.batas
+  };
 }
 
 function violation_(req) {
   const u = session_(req.token, 'siswa');
-  return withLock_(function () {
-    const row = examRows_().find(function (r) { return str_(r.idujian) === str_(req.idUjian); });
-    const sh = logSheet_(), lg = findLog_(sh, str_(req.idUjian), u.nomor);
-    if (!row || !lg) throw new Error('Sesi ujian tidak ditemukan.');
-    const ex = examPublic_(row);
-    let status = str_(lg.vals[L.STATUS]), vio = Number(lg.vals[L.VIO]) || 0;
-    if (status !== 'Sedang Mengerjakan') return { ok: true, status: status, violations: vio, batas: ex.batas };
-    const client = Number(req.clientViolations) || 0;
-    const next = client > 0 ? Math.max(vio, client) : vio + 1;     // idempoten: diulang tidak menghitung dobel
-    if (next === vio) return { ok: true, status: status, violations: vio, batas: ex.batas };
-    vio = next;
-    if (vio >= ex.batas) status = 'Terkunci';
-    const type = str_(req.type).slice(0, 80);
-    const hist = (str_(lg.vals[L.HIST]) + '\n' + stamp_() + ' - ' + type).trim().slice(-4000);
-    sh.getRange(lg.row, L.VIO + 1).setValue(vio);
-    sh.getRange(lg.row, L.STATUS + 1).setValue(status);
-    sh.getRange(lg.row, L.LAST + 1).setValue(type);
-    sh.getRange(lg.row, L.SEEN + 1).setValue(new Date());
-    sh.getRange(lg.row, L.HIST + 1).setValue(hist);
-    return { ok: true, status: status, violations: vio, batas: ex.batas };
+  const idUjian = str_(req.idUjian);
+  const row = examRows_().find(function (r) { return str_(r.idujian) === idUjian; });
+  if (!row) throw new Error('Sesi ujian tidak ditemukan.');
+  const ex = examPublic_(row);
+  const sh = logSheet_(), lg = findLog_(sh, ex.id, u.nomor);
+  if (!lg) throw new Error('Sesi ujian tidak ditemukan.');
+
+  let vio = Number(lg.vals[L.VIO]) || 0, status = str_(lg.vals[L.STATUS]);
+  if (status !== 'Sedang Mengerjakan') return { ok: true, status: status, violations: vio, batas: ex.batas };
+
+  const client = Number(req.clientViolations) || 0;
+  const next = client > 0 ? Math.max(vio, client) : vio + 1;
+  if (next === vio) return { ok: true, status: status, violations: vio, batas: ex.batas };
+
+  vio = next;
+  if (vio >= ex.batas) status = 'Terkunci';
+  const type = str_(req.type).slice(0, 80) || 'Pelanggaran';
+  const hist = (str_(lg.vals[L.HIST]) + '\n' + stamp_() + ' - ' + type).trim().slice(-4000);
+
+  sh.getRange(lg.row, L.VIO + 1).setValue(vio);
+  sh.getRange(lg.row, L.STATUS + 1).setValue(status);
+  sh.getRange(lg.row, L.LAST + 1).setValue(type);
+  sh.getRange(lg.row, L.HIST + 1).setValue(hist);
+
+  saveExamCache_(ex.id, u.nomor, {
+    status: status, vio: vio,
+    endMs: new Date(lg.vals[L.END]).getTime(), extra: Number(lg.vals[L.EXTRA]) || 0
   });
+  return { ok: true, status: status, violations: vio, batas: ex.batas };
 }
 
 function finish_(req) {
   const u = session_(req.token, 'siswa');
-  return withLock_(function () {
-    const sh = logSheet_(), lg = findLog_(sh, str_(req.idUjian), u.nomor);
-    if (!lg) throw new Error('Sesi ujian tidak ditemukan.');
-    let status = str_(lg.vals[L.STATUS]);
-    if (status === 'Sedang Mengerjakan') {
-      status = req.reason === 'timeout' ? 'Selesai (Waktu Habis)' : 'Selesai';
-      sh.getRange(lg.row, L.STATUS + 1).setValue(status);
-    }
-    sh.getRange(lg.row, L.SEEN + 1).setValue(new Date());
-    return { ok: true, status: status };
-  });
+  const idUjian = str_(req.idUjian);
+  const sh = logSheet_(), lg = findLog_(sh, idUjian, u.nomor);
+  if (!lg) throw new Error('Sesi ujian tidak ditemukan.');
+  let status = str_(lg.vals[L.STATUS]);
+  if (status === 'Sedang Mengerjakan') {
+    status = req.reason === 'timeout' ? 'Selesai (Waktu Habis)' : 'Selesai';
+    sh.getRange(lg.row, L.STATUS + 1).setValue(status);
+    saveExamCache_(idUjian, u.nomor, {
+      status: status, vio: Number(lg.vals[L.VIO]) || 0,
+      endMs: new Date(lg.vals[L.END]).getTime(), extra: Number(lg.vals[L.EXTRA]) || 0
+    });
+  }
+  return { ok: true, status: status };
 }
 
 /* ===================== ADMIN / GURU ===================== */
@@ -518,10 +554,10 @@ function adminSaveExam_(req) {
   if (token && !/^[A-Z0-9]{3,12}$/.test(token)) throw new Error('Token harus 3 sampai 12 karakter, hanya huruf dan angka.');
   const kelas = str_(e.kelas).replace(/\s+/g, ' ');
   if (kelas.length > 200) throw new Error('Daftar kelas terlalu panjang (maksimal 200 karakter).');
-  return withLock_(function () {
-    const t = examTable_();                                   // baca segar (bukan cache) sebelum menulis
+  return withAdminLock_(function () {
+    const t = examTable_();
     [['jadwalmulai', 'Jadwal Mulai'], ['jadwalselesai', 'Jadwal Selesai'], ['token', 'Token'], ['kelas', 'Kelas']].forEach(function (c) {
-      if (t.headers.indexOf(c[0]) < 0) { t.sh.getRange(1, t.headers.length + 1).setValue(c[1]); t.headers.push(c[0]); }   // tambah kolom bila belum ada
+      if (t.headers.indexOf(c[0]) < 0) { t.sh.getRange(1, t.headers.length + 1).setValue(c[1]); t.headers.push(c[0]); }
     });
     const existing = id ? t.rows.find(function (r) { return str_(r.idujian) === id; }) : null;
     if (existing && !allowed_(u, existing.namasekolah)) throw new Error('Akses ditolak.');
@@ -531,20 +567,20 @@ function adminSaveExam_(req) {
       jadwalmulai: fmtSched_(mulai), jadwalselesai: fmtSched_(selesai), token: token, kelas: kelas };
     const line = t.headers.map(function (h) { return values[h] !== undefined ? values[h] : ''; });
     const target = existing ? existing._row : t.sh.getLastRow() + 1;
-    t.headers.forEach(function (h, i) {                       // jadwal dan token disimpan sebagai teks (tanpa konversi otomatis Sheets)
+    t.headers.forEach(function (h, i) {
       if (h === 'jadwalmulai' || h === 'jadwalselesai' || h === 'token' || h === 'kelas') t.sh.getRange(target, i + 1).setNumberFormat('@');
     });
     t.sh.getRange(target, 1, 1, line.length).setValues([line]);
     const rec = Object.assign({ _row: target }, values);
     const rows = existing ? t.rows.map(function (r) { return r._row === target ? rec : r; }) : t.rows.concat([rec]);
     bustExams_();
-    return { ok: true, id: id, exams: adminList_(u, rows) };    // klien tidak perlu memuat ulang
+    return { ok: true, id: id, exams: adminList_(u, rows) };
   });
 }
 
 function adminDeleteExam_(req) {
   const u = session_(req.token, 'admin');
-  return withLock_(function () {
+  return withAdminLock_(function () {
     const t = examTable_();
     const r = t.rows.find(function (x) { return str_(x.idujian) === str_(req.id); });
     let rows = t.rows;
@@ -554,7 +590,7 @@ function adminDeleteExam_(req) {
       rows = t.rows.filter(function (x) { return x._row !== r._row; });
       bustExams_();
     }
-    return { ok: true, exams: adminList_(u, rows) };            // idempoten: sudah terhapus tetap sukses
+    return { ok: true, exams: adminList_(u, rows) };
   });
 }
 
@@ -566,23 +602,21 @@ function adminGetLogs_(req) {
   const logs = v.filter(function (r) {
     return allowed_(u, r[L.SCHOOL]) && (!req.idUjian || str_(r[L.ID]) === str_(req.idUjian));
   }).map(function (r) {
-    const seen = new Date(r[L.SEEN]).getTime(), status = str_(r[L.STATUS]);
-    const sisa = status === 'Sedang Mengerjakan' ? Math.max(0, Math.floor((effEnd_(r, cap[str_(r[L.ID])]) - now) / 1000)) : null;
-    return { idUjian: str_(r[L.ID]), sekolah: str_(r[L.SCHOOL]), nomor: str_(r[L.NO]), nama: str_(r[L.NAME]),
+    const idUjian = str_(r[L.ID]), status = str_(r[L.STATUS]);
+    const sisa = status === 'Sedang Mengerjakan' ? Math.max(0, Math.floor((effEnd_(r, cap[idUjian]) - now) / 1000)) : null;
+    return { idUjian: idUjian, sekolah: str_(r[L.SCHOOL]), nomor: str_(r[L.NO]), nama: str_(r[L.NAME]),
       kelas: str_(r[L.CLASS]), pelanggaran: Number(r[L.VIO]) || 0, status: status,
-      terakhir: str_(r[L.LAST]), online: (now - seen) < 30000, seenAgo: Math.round((now - seen) / 1000),
-      sisaSec: sisa, tambahan: Number(r[L.EXTRA]) || 0 };
+      terakhir: str_(r[L.LAST]), sisaSec: sisa, tambahan: Number(r[L.EXTRA]) || 0 };
   });
   return { ok: true, logs: logs };
 }
 
-/* Tambah waktu untuk satu peserta. Bila peserta sudah selesai/waktu habis, ujian dibuka kembali. */
 function adminAddTime_(req) {
   const u = session_(req.token, 'admin');
   const menit = parseInt(req.menit, 10);
   if (!(menit >= 1 && menit <= 240)) throw new Error('Tambahan waktu harus 1 sampai 240 menit.');
   const alasan = str_(req.alasan).slice(0, 80);
-  return withLock_(function () {
+  return withAdminLock_(function () {
     const sh = logSheet_(), idUjian = str_(req.idUjian), nomor = str_(req.nomor), lg = findLog_(sh, idUjian, nomor);
     if (!lg) throw new Error('Data peserta tidak ditemukan.');
     if (!allowed_(u, lg.vals[L.SCHOOL])) throw new Error('Akses ditolak.');
@@ -599,7 +633,8 @@ function adminAddTime_(req) {
     sh.getRange(lg.row, L.STATUS + 1).setValue(status);
     sh.getRange(lg.row, L.HIST + 1).setValue(hist);
     sh.getRange(lg.row, L.EXTRA + 1).setValue(extra);
-    CacheService.getScriptCache().put('ext_' + idUjian + '_' + nomor, '1', 21600);   // agar ujian tampil lagi di daftar peserta walau jadwal sudah tutup
+    saveExamCache_(idUjian, nomor, { status: status, vio: Number(lg.vals[L.VIO]) || 0, endMs: newEnd, extra: extra });
+    CacheService.getScriptCache().put('ext_' + idUjian + '_' + nomor, '1', 21600);
     let peringatan = '';
     if (status === 'Terkunci') peringatan = 'Peserta masih terkunci. Buka kunci agar bisa melanjutkan.';
     else if (ex.state === 'Nonaktif') peringatan = 'Ujian sedang Nonaktif. Aktifkan agar peserta bisa melanjutkan.';
@@ -610,14 +645,15 @@ function adminAddTime_(req) {
 
 function adminUnlock_(req) {
   const u = session_(req.token, 'admin');
-  return withLock_(function () {
-    const sh = logSheet_(), lg = findLog_(sh, str_(req.idUjian), str_(req.nomor));
+  return withAdminLock_(function () {
+    const sh = logSheet_(), idUjian = str_(req.idUjian), nomor = str_(req.nomor), lg = findLog_(sh, idUjian, nomor);
     if (!lg) throw new Error('Data tidak ditemukan.');
     if (!allowed_(u, lg.vals[L.SCHOOL])) throw new Error('Akses ditolak.');
     const hist = (str_(lg.vals[L.HIST]) + '\n' + stamp_() + ' - dibuka oleh ' + u.nama).trim().slice(-4000);
     sh.getRange(lg.row, L.VIO + 1).setValue(0);
     sh.getRange(lg.row, L.STATUS + 1).setValue('Sedang Mengerjakan');
     sh.getRange(lg.row, L.HIST + 1).setValue(hist);
+    saveExamCache_(idUjian, nomor, { status: 'Sedang Mengerjakan', vio: 0, endMs: new Date(lg.vals[L.END]).getTime(), extra: Number(lg.vals[L.EXTRA]) || 0 });
     return { ok: true };
   });
 }
