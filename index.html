@@ -27,7 +27,6 @@
   html, body { height: 100%; }
   body { background: #0F172A; color: #E2E8F0; font-family: 'Plus Jakarta Sans', Inter, system-ui, sans-serif; overflow-x: hidden;
          padding-top: env(safe-area-inset-top, 0px); padding-bottom: env(safe-area-inset-bottom, 0px); }
-  /* latar: grid halus + dua cahaya yang bergeser pelan */
   .bg-scene { position: fixed; inset: 0; z-index: -1; overflow: hidden;
     background-image: linear-gradient(135deg, rgba(37, 99, 235, .65) 100%, rgba(79, 70, 229, .45) 100%, rgba(15, 23, 42, .85) 100%),
         url('bg.jpeg');
@@ -43,7 +42,6 @@
   .glass { background: rgba(30,41,59,.55); backdrop-filter: blur(14px); -webkit-backdrop-filter: blur(14px); border: 1px solid rgba(148,163,184,.16); }
   .panel { background: rgba(15,23,42,.72); border: 1px solid rgba(148,163,184,.16); border-radius: 18px; }
 
-  /* kartu gerbang: miring 3D + pendar mengikuti kursor */
   .tilt { position: relative; transform: perspective(900px) rotateX(var(--rx,0deg)) rotateY(var(--ry,0deg)); transition: transform .18s ease-out, border-color .2s; will-change: transform; }
   .tilt::before { content: ''; position: absolute; inset: -1px; border-radius: inherit; pointer-events: none; opacity: 0; transition: opacity .25s;
     background: radial-gradient(380px circle at var(--mx,50%) var(--my,50%), var(--glow, rgba(79,70,229,.55)), transparent 62%);
@@ -114,15 +112,10 @@
 <script>
 /* ======================================================================
  *  CBT NUSANTARA - Frontend
- *  Isi API_URL dengan URL Web App Google Apps Script (.../exec).
- *  Jika dikosongkan, aplikasi berjalan dalam MODE DEMO (data lokal di browser).
  * ====================================================================== */
-const API_URL = 'https://script.google.com/macros/s/AKfycbyB9ORRHRmRihpn3DGmIFZIoePeGUgzzBGYlXJj3IQtPE8JyV7EHmI20XeCemZeQL4GHQ/exec';
-const HEARTBEAT_MS = 20000;      // sinkron status ujian siswa ke server
-const MONITOR_MS = 8000;         // refresh tabel monitoring admin
-const DASH_REFRESH_MS = 20000;   // refresh daftar ujian di dashboard siswa
-// Di HP/tablet, browser sering melepas layar penuh sendiri (keyboard, gestur kembali, bilah alamat).
-// false = keluar layar penuh di HP tidak dihitung pelanggaran (hanya diminta kembali). true = dihitung seperti di komputer.
+const API_URL = 'https://script.google.com/macros/s/AKfycbyrMCtACL8797gK_KXMM6Dv1RBbQwU5XlPuVxNJ7jGBXw2WmLxgvK5tYnBtzOzMYAwSLQ/exec';
+const MONITOR_MS = 10000;        // refresh tabel monitoring admin
+const DASH_REFRESH_MS = 25000;   // refresh daftar ujian di dashboard siswa
 const MOBILE_FULLSCREEN_STRICT = false;
 
 /* ---------------------------- util ---------------------------- */
@@ -143,28 +136,28 @@ function normForm(raw) {
   return u;
 }
 
-/* ---------------------------- kelas ("11", "XI", "11 IPA", "XI IPA 1" setara) ---------------------------- */
+/* ---------------------------- kelas ---------------------------- */
 const ROMAN = { I: 1, II: 2, III: 3, IV: 4, V: 5, VI: 6, VII: 7, VIII: 8, IX: 9, X: 10, XI: 11, XII: 12, XIII: 13 };
 function kelasTokens(v) {
   const t = String(v == null ? '' : v).toUpperCase().replace(/(\d)([A-Z])/g, '$1 $2').replace(/([A-Z])(\d)/g, '$1 $2').replace(/[^A-Z0-9]+/g, ' ').trim().split(' ').filter(Boolean);
   if (t.length && ROMAN[t[0]]) t[0] = String(ROMAN[t[0]]);
   return t;
 }
-function kelasMatch(ek, sk) {                    // sama dengan di server (dipakai mode demo)
+function kelasMatch(ek, sk) {
   const en = String(ek == null ? '' : ek).split(/[,;\n]+/).map(kelasTokens).filter(t => t.length);
   if (!en.length) return true;
   const s = kelasTokens(sk);
   return en.some(e => e.length <= s.length && e.every((tok, i) => tok === s[i]));
 }
 
-/* ---------------------------- layar penuh (lintas browser) ---------------------------- */
+/* ---------------------------- layar penuh ---------------------------- */
 const fsEl = () => document.fullscreenElement || document.webkitFullscreenElement || null;
-const fsSupported = () => { const d = document.documentElement; return !!(d.requestFullscreen || d.webkitRequestFullscreen); };   // iPhone Safari/Chrome: tidak ada
+const fsSupported = () => { const d = document.documentElement; return !!(d.requestFullscreen || d.webkitRequestFullscreen); };
 const isStandalone = () => (window.matchMedia && matchMedia('(display-mode: standalone)').matches) || window.navigator.standalone === true;
 const IS_TOUCH = !!(window.matchMedia && matchMedia('(pointer: coarse) and (hover: none)').matches);
 const IN_APP_BROWSER = /FBAN|FBAV|Instagram|Line\/|MicroMessenger|TikTok|WhatsApp|; wv\)/i.test(navigator.userAgent);
 const fsNeeded = () => fsSupported() && !isStandalone();
-function enterFs() {                     // aman dipanggil di browser apa pun; selalu mengembalikan Promise<boolean>
+function enterFs() {
   const d = document.documentElement, f = d.requestFullscreen || d.webkitRequestFullscreen;
   if (!f) return Promise.resolve(false);
   try { return Promise.resolve(f.call(d, { navigationUI: 'hide' })).then(() => true, () => false); } catch { return Promise.resolve(false); }
@@ -185,7 +178,7 @@ function loading(d) { pending += d; const b = $('#loadbar'); if (b) b.style.opac
 async function httpOnce(url, opts) {
   const ctl = new AbortController(), to = setTimeout(() => ctl.abort(), 30000);
   loading(1);
-  const fail = (m) => { const e = new Error(m); e.transient = true; return e; };   // gangguan jaringan/server: boleh diulang
+  const fail = (m) => { const e = new Error(m); e.transient = true; return e; };
   try {
     let res; try { res = await fetch(url, { ...opts, signal: ctl.signal }); }
     catch (e) { throw e.name === 'AbortError' ? fail('Server terlalu lama merespons (lebih dari 30 detik).') : fail('Tidak bisa menghubungi server. Periksa internet, API_URL, dan akses deployment "Anyone".'); }
@@ -249,7 +242,7 @@ function busy(btn, on, label) {
 
 function view(html) { clearTimers('dash', 'mon', 'cd'); const a = $('#app'); a.innerHTML = html; a.firstElementChild && a.firstElementChild.classList.add('view-in'); paint(); bindTilt(); updConn(); }
 
-document.addEventListener('pointerdown', e => {            // efek ripple
+document.addEventListener('pointerdown', e => {
   const b = e.target.closest('.btn'); if (!b || b.disabled) return;
   const r = b.getBoundingClientRect(), d = Math.max(r.width, r.height), s = document.createElement('span');
   s.className = 'ripple'; s.style.cssText = `width:${d}px;height:${d}px;left:${e.clientX - r.left - d / 2}px;top:${e.clientY - r.top - d / 2}px`;
@@ -275,7 +268,7 @@ function updConn() {
   el.innerHTML = `<button class="glass rounded-full pl-3 pr-4 py-1.5 flex items-center gap-2 text-xs text-slate-300" onclick="connDetail()"><span class="pulse-dot" style="--c:${m[0]}"></span>${m[1]}</button>`;
 }
 function connDetail() { if (conn === 'off') toast(connMsg || 'Tidak diketahui', 'err', 9000); checkConn(); }
-async function checkConn() { if (!API_URL) return setConn('demo'); try { await apiGet('ping'); } catch (e) { /* status diatur oleh http() */ } }
+async function checkConn() { if (!API_URL) return setConn('demo'); try { await apiGet('ping'); } catch (e) { } }
 window.addEventListener('online', checkConn);
 window.addEventListener('offline', () => setConn('off', 'Perangkat tidak terhubung ke internet.'));
 
@@ -324,17 +317,34 @@ async function viewLoginSiswa() {
       <div><label class="lbl" for="sk">Nama sekolah</label><select id="sk" class="input" required><option value="">Memuat daftar sekolah...</option></select></div>
       <div><label class="lbl" for="no">Nomor peserta</label><input id="no" class="input" required inputmode="numeric" placeholder="Contoh: 1001"></div>
       <div><label class="lbl" for="pw">Password</label><input id="pw" type="password" class="input" required placeholder="Password dari sekolah"></div>
+      <div><label class="lbl" for="tok-in">Token ujian <span class="font-normal text-slate-500">(opsional, jika sudah diumumkan)</span></label>
+        <input id="tok-in" class="input font-mono uppercase tracking-widest" maxlength="12" placeholder="Langsung masuk soal jika diisi"></div>
       <button class="btn btn-primary w-full" type="submit">${icon('log-in', 'w-4 h-4')} Masuk</button>
     </form>`));
-  const fill = list => { $('#sk').innerHTML = '<option value="">Pilih sekolah</option>' + list.map(s => `<option>${esc(s)}</option>`).join(''); };
+  const fill = list => {
+    $('#sk').innerHTML = (list.length === 1 ? '' : '<option value="">Pilih sekolah</option>') + list.map(s => `<option>${esc(s)}</option>`).join('');
+    if (list.length === 1) $('#sk').value = list[0];
+  };
   const cached = JSON.parse(sessionStorage.getItem('cbt_schools') || 'null'); if (cached) fill(cached);
-  try { const r = await apiGet('schools'); sessionStorage.setItem('cbt_schools', JSON.stringify(r.schools)); const cur = $('#sk') && $('#sk').value; if ($('#sk')) { fill(r.schools); $('#sk').value = cur || ''; } }
+  try { const r = await apiGet('schools'); sessionStorage.setItem('cbt_schools', JSON.stringify(r.schools)); const cur = $('#sk') && $('#sk').value; if ($('#sk')) { fill(r.schools); if (cur) $('#sk').value = cur; } }
   catch (e) { if (!cached && $('#sk')) $('#sk').innerHTML = '<option value="">Gagal memuat sekolah</option>'; toast(e.message, 'err', 8000); }
   $('#f').onsubmit = async e => {
     e.preventDefault(); const b = e.submitter || $('#f button[type=submit]'); busy(b, true, 'Memeriksa data...');
+    const tokAwal = ($('#tok-in').value || '').trim().toUpperCase();
     try {
       const r = await api('loginSiswa', { sekolah: $('#sk').value, nomor: $('#no').value.trim(), password: $('#pw').value });
-      S = { role: 'siswa', token: r.token, user: r.user, exams: r.exams, skew: r.serverNow - Date.now(), tz: r.tz, tzLabel: r.tzLabel }; saveS(); toast('Selamat datang, ' + r.user.nama, 'ok'); viewSiswaDash();
+      S = { role: 'siswa', token: r.token, user: r.user, exams: r.exams, skew: r.serverNow - Date.now(), tz: r.tz, tzLabel: r.tzLabel, preToken: tokAwal }; saveS();
+      toast('Selamat datang, ' + r.user.nama, 'ok');
+      const now = nowMs();
+      const ready = (r.exams || []).filter(x => x.lanjut || calcState({ ...x, status: 'Aktif' }, now) === 'Berlangsung');
+      if (tokAwal && ready.length === 1) {
+        const fsP = fsNeeded() ? enterFs() : Promise.resolve(false);
+        const st = await api('startExam', { token: S.token, idUjian: ready[0].id, tokenUjian: tokAwal });
+        const fsOk = await fsP;
+        if (st.status === 'Sedang Mengerjakan') return runExam(st, fsOk);
+        exitFs();
+      }
+      viewSiswaDash();
     } catch (err) { toast(err.message, 'err'); $('#f').classList.remove('shake'); void $('#f').offsetWidth; $('#f').classList.add('shake'); busy(b, false); }
   };
 }
@@ -392,12 +402,12 @@ function viewSiswaDash() {
   timers.cd = setInterval(tickCountdowns, 1000);
 }
 
-const nowMs = () => Date.now() + ((S && S.skew) || 0);       // jam server (bukan jam perangkat siswa)
+const nowMs = () => Date.now() + ((S && S.skew) || 0);
 function fmtWhen(ms, tz) {
   try { return new Date(ms).toLocaleString('id-ID', { timeZone: tz || undefined, day: '2-digit', month: 'short', hour: '2-digit', minute: '2-digit', hour12: false }).replace(/\./g, ':').replace(',', ''); }
   catch { return new Date(ms).toLocaleString('id-ID'); }
 }
-function calcState(x, now) {            // sama dengan perhitungan di server
+function calcState(x, now) {
   if (x.status !== 'Aktif') return 'Nonaktif';
   const a = x.mulaiMs, b = x.selesaiMs;
   if (a == null && b == null) return 'Aktif';
@@ -447,8 +457,9 @@ async function beginExam(id, needToken) {
   const fsNote = fsNeeded() ? 'Ujian akan membuka layar penuh.'
     : fsSupported() ? '' : 'Browser ini tidak mendukung layar penuh. Ujian tetap berjalan; berpindah aplikasi atau tab tetap dihitung pelanggaran.';
   const appNote = IN_APP_BROWSER ? `<p class="text-amber-300">Anda membuka lewat aplikasi lain (mis. WhatsApp atau Instagram). Salin tautan lalu buka di Chrome atau Safari agar pemantauan ujian berfungsi.</p>` : '';
+  const savedTok = esc(S.preToken || '');
   const tokenField = e.perluToken ? `<div class="mt-3"><label class="lbl" for="tok">Token ujian (dari pengawas)</label>
-    <input id="tok" class="input font-mono uppercase tracking-widest" maxlength="12" autocomplete="off" autocapitalize="characters" spellcheck="false" placeholder="Masukkan token">
+    <input id="tok" class="input font-mono uppercase tracking-widest" maxlength="12" value="${savedTok}" autocomplete="off" autocapitalize="characters" spellcheck="false" placeholder="Masukkan token">
     ${needToken ? '' : '<p class="text-xs text-slate-400 mt-1">Jika Anda melanjutkan ujian yang sudah dimulai, token tidak perlu diisi.</p>'}</div>` : '';
   let fsPromise = Promise.resolve(false), tokenVal = '', rootEl = null;
   const go = await ask({
@@ -457,7 +468,7 @@ async function beginExam(id, needToken) {
            <label class="flex gap-2 items-start mt-3 cursor-pointer"><input type="checkbox" id="agree" class="mt-1 accent-indigo-500"><span>Saya sudah membaca aturan dan siap mengerjakan.</span></label>`,
     actions: [{ id: 'no', label: 'Batal' },
               { id: 'go', label: 'Mulai sekarang', kind: 'btn-primary', disabled: true,
-                sync: () => { tokenVal = rootEl ? ((rootEl.querySelector('#tok') || {}).value || '').trim() : ''; if (fsNeeded()) fsPromise = enterFs(); } }],   // layar penuh diminta saat disentuh, sebelum menunggu server
+                sync: () => { tokenVal = rootEl ? ((rootEl.querySelector('#tok') || {}).value || '').trim() : ''; if (fsNeeded()) fsPromise = enterFs(); } }],
     onOpen: r => {
       rootEl = r; const c = r.querySelector('#agree'), g = r.querySelector('[data-act=go]'), t = r.querySelector('#tok');
       const upd = () => { g.disabled = !c.checked || (!!t && !!needToken && t.value.trim().length < 3); };
@@ -467,11 +478,12 @@ async function beginExam(id, needToken) {
   });
   if (go !== 'go') return;
   toast('Menyiapkan ujian...', 'info', 2500);
+  await new Promise(res => setTimeout(res, Math.floor(Math.random() * 1200)));
   let r;
-  try { r = await api('startExam', { token: S.token, idUjian: id, tokenUjian: tokenVal }); }   // cek ulang jadwal, token, dan status di server
+  try { r = await api('startExam', { token: S.token, idUjian: id, tokenUjian: tokenVal }); }
   catch (err) {
     exitFs(); toast(err.message, 'err');
-    if (/token/i.test(err.message) && !/terlalu banyak/i.test(err.message)) return beginExam(id, true);   // token diperlukan atau salah: tanyakan lagi (wajib diisi)
+    if (/token/i.test(err.message) && !/terlalu banyak/i.test(err.message)) return beginExam(id, true);
     refreshExams(); return;
   }
   const fsOk = await fsPromise;
@@ -480,10 +492,10 @@ async function beginExam(id, needToken) {
 }
 
 /* ======================================================================
- *  HALAMAN UJIAN + SISTEM ANTI-KECURANGAN
+ *  HALAMAN UJIAN + SISTEM ANTI-KECURANGAN (TANPA HEARTBEAT)
  * ====================================================================== */
-let X = null;                  // state ujian aktif
-const G = {};                  // handler guard
+let X = null;
+const G = {};
 let lastV = 0;
 
 const logKey = () => `cbt_log_${X.id}_${S.user.nomor}`;
@@ -492,7 +504,7 @@ function logLocal(type) { try { const k = logKey(), a = JSON.parse(localStorage.
 function runExam(r, fsOk) {
   const u = S.user;
   X = { id: r.exam.id, nama: r.exam.nama, sekolah: r.exam.sekolah, batas: r.batas, vio: r.violations, endAt: Date.now() + r.remainingSec * 1000,
-        link: r.link || '', locked: false, finished: false, active: false, inflight: 0, loads: 0, lockedAt: 0, devOpen: false };
+        link: r.link || '', locked: false, finished: false, active: false, loads: 0, devOpen: false };
   clearTimers();
   view(`<div id="exam" class="fixed inset-0 flex flex-col bg-ink no-sel">
     <header class="relative z-20 bg-slate-900/95 border-b border-slate-700/60 px-3 sm:px-5 py-2.5 flex items-center gap-3 flex-wrap">
@@ -521,7 +533,7 @@ function runExam(r, fsOk) {
   $('#frame').addEventListener('load', () => { X && X.loads++; if (X && X.loads >= 2 && !X.locked && !X.finished) toast('Jika jawaban sudah terkirim, tekan "Selesai ujian".', 'info', 8000); });
   updBadge();
   if (r.status === 'Sedang Mengerjakan' && !fsSupported() && !isStandalone()) toast('Browser ini tidak mendukung layar penuh. Pelanggaran layar penuh tidak dihitung, tetapi berpindah aplikasi atau tab tetap dihitung. Di iPhone, buka lewat "Tambahkan ke Layar Utama" untuk tampilan penuh.', 'info', 12000);
-  if (r.status === 'Sedang Mengerjakan') { setFrame(); startGuard(); timers.tick = setInterval(tick, 1000); timers.hb = setInterval(heartbeat, HEARTBEAT_MS); tick(); }
+  if (r.status === 'Sedang Mengerjakan') { setFrame(); startGuard(); timers.tick = setInterval(tick, 1000); tick(); }
   else if (r.status === 'Terkunci') { X.locked = true; showEnd('locked'); }
   else { X.finished = true; showEnd(/Waktu/.test(r.status) ? 'timeup' : 'done'); }
 }
@@ -573,7 +585,7 @@ function startGuard() {
   window.addEventListener('keydown', G.key, true); window.addEventListener('keyup', G.keyup, true);
   ['contextmenu', 'copy', 'cut', 'paste', 'dragstart', 'selectstart'].forEach(ev => document.addEventListener(ev, G.stop, true));
   window.addEventListener('beforeprint', G.print); window.addEventListener('beforeunload', G.unload);
-  timers.dev = setInterval(() => {                            // deteksi DevTools yang menempel (saat layar penuh)
+  timers.dev = setInterval(() => {
     if (!X || X.locked) return;
     const open = !IS_TOUCH && !!fsEl() && (window.outerWidth - window.innerWidth > 200 || window.outerHeight - window.innerHeight > 250);
     if (open && !X.devOpen) violate('Terdeteksi alat pengembang terbuka'); X.devOpen = open;
@@ -589,16 +601,18 @@ function stopGuard() {
 }
 function leaveFullscreen() { if (fsEl()) { if (X) X.exiting = true; exitFs(); setTimeout(() => X && (X.exiting = false), 600); } }
 function killFrame() { const f = $('#frame'); if (f) { f.src = 'about:blank'; f.style.visibility = 'hidden'; } }
-function stopExamHard() { if (!X) return; stopGuard(); clearTimers('tick', 'hb', 'dev', 'ext'); leaveFullscreen(); X = null; }
+function stopExamHard() { if (!X) return; stopGuard(); clearTimers('tick', 'dev'); leaveFullscreen(); X = null; }
 
 /* ---- pelanggaran ---- */
 function violate(type) {
   if (!X || !X.active || X.locked || X.finished) return;
-  const now = Date.now(); if (now - lastV < 1500) return; lastV = now;       // satu aksi = satu pelanggaran
+  const now = Date.now(); if (now - lastV < 1500) return; lastV = now;
   X.vio++; updBadge(); logLocal(type);
   if (X.vio >= X.batas) lockNow(); else showWarning(type);
-  X.inflight++;
-  api('violation', { token: S.token, idUjian: X.id, type, clientViolations: X.vio }).then(syncState).catch(() => { /* offline: heartbeat akan menyinkronkan */ }).finally(() => X && X.inflight--);
+  api('violation', { token: S.token, idUjian: X.id, type, clientViolations: X.vio }).then(r => {
+    if (!X || !r) return;
+    if (r.status === 'Terkunci' && !X.locked) { X.vio = Math.max(X.vio, r.violations); lockNow(); }
+  }).catch(() => { });
 }
 function showWarning(type) {
   const root = $('#overlay-root'); if (!root) return;
@@ -613,7 +627,7 @@ function showWarning(type) {
 }
 function lockNow() {
   if (!X || X.locked) return;
-  X.locked = true; X.lockedAt = Date.now(); killFrame(); leaveFullscreen(); showEnd('locked');
+  X.locked = true; killFrame(); leaveFullscreen(); showEnd('locked');
 }
 function unlockNow() {
   X.locked = false; $('#overlay-root').innerHTML = ''; setFrame(); updBadge();
@@ -631,36 +645,36 @@ function showEnd(kind) {
     <h2 class="mt-6 text-4xl font-extrabold tracking-tight ${c[1]}">${c[3]}</h2>
     <p class="mt-4 text-slate-300 text-lg">${c[4]}</p>
     ${X ? `<p class="mt-2 text-sm text-slate-500">Pelanggaran tercatat: ${X.vio} dari ${X.batas}</p>` : ''}
-    ${kind === 'timeup' ? '<p class="mt-3 text-sm text-slate-400">Butuh tambahan waktu? Hubungi pengawas. Jika disetujui, tombol Lanjutkan ujian akan muncul di sini.</p><div id="ext-area"></div>' : ''}
-    <button id="back" class="btn btn-ghost mt-8">${icon('house', 'w-4 h-4')} Kembali ke dashboard</button></div></div>`;
+    ${kind === 'locked' ? '<div class="mt-5"><button id="chk-unlock" class="btn btn-primary">${icon("refresh-cw", "w-4 h-4")} Cek status kunci</button></div>' : ''}
+    ${kind === 'timeup' ? '<p class="mt-3 text-sm text-slate-400">Butuh tambahan waktu? Hubungi pengawas, lalu tekan tombol di bawah.</p><div class="mt-4"><button id="chk-ext" class="btn btn-ok">${icon("refresh-cw", "w-4 h-4")} Cek tambahan waktu</button></div>' : ''}
+    <div class="mt-4"><button id="back" class="btn btn-ghost">${icon('house', 'w-4 h-4')} Kembali ke dashboard</button></div></div></div>`;
   paint();
   $('#back').onclick = () => { stopExamHard(); viewSiswaDash(); refreshExams(); };
-  if (kind === 'timeup') watchExtension();
-}
-function watchExtension() {                      // layar "waktu habis": cek tiap 10 detik apakah pengawas menambah waktu
-  clearTimers('ext');
-  timers.ext = setInterval(async () => {
-    if (!X || !$('#ext-area')) return clearTimers('ext');
-    try {
-      const r = await api('heartbeat', { token: S.token, idUjian: X.id, clientViolations: X.vio });
-      if (r.status === 'Sedang Mengerjakan' && r.remainingSec > 0) { clearTimers('ext'); offerResume(); }
-    } catch (e) { if (/Sesi berakhir/.test(e.message)) clearTimers('ext'); }
-  }, 10000);
-}
-function offerResume() {
-  const area = $('#ext-area'); if (!area || !X) return;
-  area.innerHTML = `<div class="mt-5 p-4 rounded-xl bg-ok/15 border border-emerald-500/40"><p class="text-emerald-200 font-semibold">Pengawas memberi tambahan waktu.</p>
-    <button id="resume" class="btn btn-ok mt-3">${icon('play', 'w-4 h-4')} Lanjutkan ujian</button></div>`;
-  paint();
-  $('#resume').onclick = async () => {
-    const id = X.id, fsP = fsNeeded() ? enterFs() : Promise.resolve(false);          // layar penuh diminta saat disentuh
-    try {
-      const r = await api('startExam', { token: S.token, idUjian: id });
-      const fsOk = await fsP;
-      if (r.status !== 'Sedang Mengerjakan') { exitFs(); toast('Ujian belum bisa dilanjutkan. Hubungi pengawas.', 'warn'); return; }
-      runExam(r, fsOk);
-    } catch (e) { exitFs(); toast(e.message, 'err'); }
-  };
+  if (kind === 'locked') {
+    $('#chk-unlock').onclick = async () => {
+      const b = $('#chk-unlock'); busy(b, true, 'Memeriksa...');
+      try {
+        const r = await api('checkStatus', { token: S.token, idUjian: X.id });
+        if (r.status === 'Sedang Mengerjakan') { X.vio = r.violations; X.endAt = Date.now() + r.remainingSec * 1000; unlockNow(); }
+        else toast('Ujian masih terkunci. Hubungi pengawas terlebih dahulu.', 'warn');
+      } catch (e) { toast(e.message, 'err'); } finally { busy(b, false); }
+    };
+  }
+  if (kind === 'timeup') {
+    $('#chk-ext').onclick = async () => {
+      const b = $('#chk-ext'); busy(b, true, 'Memeriksa...');
+      try {
+        const r = await api('checkStatus', { token: S.token, idUjian: X.id });
+        if (r.status === 'Sedang Mengerjakan' && r.remainingSec > 0) {
+          const id = X.id, fsP = fsNeeded() ? enterFs() : Promise.resolve(false);
+          const st = await api('startExam', { token: S.token, idUjian: id });
+          const fsOk = await fsP;
+          if (st.status === 'Sedang Mengerjakan') return runExam(st, fsOk);
+          exitFs();
+        } else toast('Belum ada tambahan waktu dari pengawas.', 'warn');
+      } catch (e) { toast(e.message, 'err'); } finally { busy(b, false); }
+    };
+  }
 }
 
 async function confirmFinish() {
@@ -671,24 +685,6 @@ async function confirmFinish() {
   X.finished = true; stopGuard();
   try { await api('finish', { token: S.token, idUjian: X.id }); } catch (e) { toast('Status selesai belum tersimpan di server: ' + e.message, 'warn'); }
   killFrame(); leaveFullscreen(); showEnd('done');
-}
-
-/* ---- sinkron dengan server ---- */
-async function heartbeat() {
-  if (!X || X.finished) return;
-  try { syncState(await api('heartbeat', { token: S.token, idUjian: X.id, clientViolations: X.vio })); }
-  catch (e) { if (/Sesi berakhir/.test(e.message)) toast('Sesi login berakhir. Jawaban di Google Form tetap aman; login ulang untuk melanjutkan.', 'warn', 8000); }
-}
-function syncState(r) {
-  if (!X || X.finished || !r) return;
-  if (typeof r.remainingSec === 'number') { const ne = Date.now() + r.remainingSec * 1000; if (ne - X.endAt > 30000 && !X.locked) toast('Waktu ujian ditambah oleh pengawas.', 'ok', 6000); X.endAt = ne; }
-  if (r.batas) X.batas = r.batas;
-  if (r.status === 'Terkunci') { X.vio = Math.max(X.vio, r.violations); if (!X.locked) lockNow(); }
-  else if (r.status === 'Sedang Mengerjakan') {
-    if (X.locked) { if (!X.inflight && Date.now() - X.lockedAt > 12000 && r.violations < X.batas) { X.vio = r.violations; unlockNow(); } }
-    else { if (r.violations > X.vio) X.vio = r.violations; if (r.examActive === false) toast('Admin menonaktifkan ujian ini. Hubungi pengawas.', 'warn', 6000); }
-  } else if (/^Selesai/.test(r.status || '')) { X.finished = true; stopGuard(); killFrame(); leaveFullscreen(); showEnd(/Waktu/.test(r.status) ? 'timeup' : 'done'); }
-  updBadge();
 }
 
 /* ======================================================================
@@ -724,7 +720,7 @@ function setTab(t) {
 const newId = () => 'UJ-' + Date.now().toString(36).toUpperCase() + Math.random().toString(36).slice(2, 5).toUpperCase();
 const genToken = () => { const a = 'ABCDEFGHJKMNPQRSTUVWXYZ23456789', v = crypto.getRandomValues(new Uint8Array(6)); return Array.from(v, n => a[n % a.length]).join(''); };
 async function copyText(t) { try { await navigator.clipboard.writeText(t); toast('Token disalin', 'ok', 1500); } catch { toast('Tidak bisa menyalin otomatis. Token: ' + t, 'warn', 6000); } }
-function kelasChips() {                          // pilihan cepat dari kelas yang ada di sheet Siswa untuk sekolah terpilih
+function kelasChips() {
   const box = $('#x-kelas-chips'); if (!box) return;
   const list = (A.kelas && A.kelas[$('#x-sk').value.trim()]) || [];
   const grades = [...new Set(list.map(k => kelasTokens(k)[0]).filter(t => /^\d+$/.test(t)))].sort((a, b) => a - b);
@@ -793,7 +789,7 @@ function renderExamAdmin(edit) {
       if (token && !/^[A-Z0-9]{3,12}$/.test(token)) throw new Error('Token 3 sampai 12 karakter, hanya huruf dan angka.');
       const dur = +$('#x-dr').value;
       if (mulai && selesai && (Date.parse(selesai) - Date.parse(mulai)) / 60000 < dur) toast('Catatan: rentang jadwal lebih singkat dari durasi ujian. Peserta dihentikan saat jadwal ditutup.', 'warn', 8000);
-      const id = $('#x-id').value || newId(); $('#x-id').value = id;          // ID dibuat di sini agar pengulangan tidak menggandakan ujian
+      const id = $('#x-id').value || newId(); $('#x-id').value = id;
       const r = await api('adminSaveExam', { token: S.token, exam: { id, sekolah: $('#x-sk').value.trim(), nama: $('#x-nm').value.trim(), link: $('#x-ln').value,
         batas: +$('#x-bt').value, durasi: dur, status: $('#x-st').value, mulai, selesai, token, kelas: $('#x-kelas').value.trim() } });
       A.exams = r.exams; toast('Ujian tersimpan dan tersinkron ke Google Sheets', 'ok'); renderExamAdmin();
@@ -831,7 +827,7 @@ function drawExamTable() {
     const x = A.exams.find(v => v.id === b.dataset.tb);
     ask({ title: x.nama, ic: 'key-round', body: `<div class="text-center py-4"><div class="text-xs text-slate-400">Token ujian</div><div class="mt-2 font-mono font-extrabold tracking-[.25em] text-5xl break-all text-indigo-200">${esc(x.token)}</div></div>`, actions: [{ id: 'ok', label: 'Tutup', kind: 'btn-primary' }] });
   });
-  box.querySelectorAll('[data-tg]').forEach(b => b.onclick = async () => {          // ubah status: tampil langsung, dibatalkan jika gagal
+  box.querySelectorAll('[data-tg]').forEach(b => b.onclick = async () => {
     const x = A.exams.find(v => v.id === b.dataset.tg), prev = x.status, prevState = x.state;
     x.status = prev === 'Aktif' ? 'Nonaktif' : 'Aktif'; x.state = calcState(x, Date.now() + A.skew); drawExamTable();
     try { const r = await api('adminSaveExam', { token: S.token, exam: { ...x } }); A.exams = r.exams; drawExamTable(); toast('Status: ' + (r.exams.find(v => v.id === x.id) || x).state, 'ok', 1800); }
@@ -860,16 +856,16 @@ function renderMonitor() {
       <span class="text-sm text-slate-400 flex items-center gap-2"><span class="pulse-dot"></span>Diperbarui tiap ${MONITOR_MS / 1000} detik</span></div>
     <div id="m-stats" class="grid grid-cols-2 lg:grid-cols-4 gap-3"></div>
     <div id="m-count" class="text-sm text-slate-400 min-h-[1.25rem]"></div>
-    <section class="panel p-4 overflow-x-auto"><table class="t"><thead><tr><th>Peserta</th><th>Sekolah / Kelas</th><th>Ujian</th><th>Pelanggaran</th><th>Status</th><th>Terakhir aktif</th><th></th></tr></thead><tbody id="m-body"><tr><td colspan="7" class="text-center text-slate-500 py-8">Memuat data...</td></tr></tbody></table></section></div>`;
+    <section class="panel p-4 overflow-x-auto"><table class="t"><thead><tr><th>Peserta</th><th>Sekolah / Kelas</th><th>Ujian</th><th>Pelanggaran</th><th>Status</th><th></th></tr></thead><tbody id="m-body"><tr><td colspan="6" class="text-center text-slate-500 py-8">Memuat data...</td></tr></tbody></table></section></div>`;
   paint();
   $('#m-f').onchange = e => { A.filter = e.target.value; loadLogs(); };
-  $('#m-q').oninput = e => { A.q = e.target.value; drawLogs(); };               // hanya menggambar ulang tabel; kolom pencarian tidak disentuh saat data diperbarui
+  $('#m-q').oninput = e => { A.q = e.target.value; drawLogs(); };
   $('#m-q').onkeydown = e => { if (e.key === 'Escape') { e.target.value = ''; A.q = ''; drawLogs(); } };
   loadLogs(); timers.mon = setInterval(loadLogs, MONITOR_MS);
 }
 let polling = false;
 async function loadLogs() {
-  if (polling) return; polling = true;                       // jangan menumpuk permintaan jika server sedang lambat
+  if (polling) return; polling = true;
   try { const r = await api('adminGetLogs', { token: S.token, idUjian: A.filter }); A.logs = r.logs; drawLogs(); }
   catch (e) { if (/Sesi berakhir/.test(e.message)) { toast(e.message, 'warn'); logout(); } }
   finally { polling = false; }
@@ -885,12 +881,12 @@ function drawLogs() {
   const q = norm(A.q).trim().replace(/\s+/g, ' '), terms = q ? q.split(' ') : [];
   const hay = x => norm(`${x.nama} ${x.nomor} ${x.kelas} ${x.sekolah}`);
   let L = all;
-  if (q) {                                                                    // frasa utuh diutamakan ("ipa 2" tidak ikut nomor 1002); jika kosong, cari per kata (urutan bebas)
+  if (q) {
     const phrase = all.filter(x => hay(x).includes(q));
     L = phrase.length ? phrase : all.filter(x => terms.every(t => hay(x).includes(t)));
   }
   if (A.sf) L = L.filter(x => A.sf === 'Selesai' ? isDone(x) : x.status === A.sf);
-  L.sort((a, b) => statusRank(a.status) - statusRank(b.status) || String(a.nama).localeCompare(String(b.nama), 'id'));   // terkunci paling atas
+  L.sort((a, b) => statusRank(a.status) - statusRank(b.status) || String(a.nama).localeCompare(String(b.nama), 'id'));
   const filtered = terms.length > 0 || !!A.sf;
   $('#m-count').innerHTML = filtered
     ? `Menampilkan <b class="text-slate-200">${L.length}</b> dari ${all.length} peserta <button type="button" class="underline ml-2 text-indigo-300" id="m-clear">Hapus filter</button>`
@@ -904,10 +900,9 @@ function drawLogs() {
     const max = ex(x.idUjian) ? ex(x.idUjian).batas : '?';
     return `<tr class="${x.status === 'Terkunci' ? 'bg-red-500/10' : ''}"><td><div class="font-semibold">${esc(x.nama)}</div><div class="text-xs text-slate-500">${esc(x.nomor)}</div></td><td>${esc(x.sekolah)}<div class="text-xs text-slate-500">${esc(x.kelas)}</div></td>
     <td>${esc(name(x.idUjian))}</td><td><b class="${x.pelanggaran ? 'text-amber-300' : ''}">${x.pelanggaran}</b> / ${max}${x.terakhir ? `<div class="text-xs text-slate-500">${esc(x.terakhir)}</div>` : ''}</td>
-    <td><span class="badge ${cls}">${x.status === 'Sedang Mengerjakan' && x.online ? '<span class="pulse-dot" style="--c:#818CF8"></span>' : ''}${esc(x.status)}</span>${(x.sisaSec != null || x.tambahan) ? `<div class="text-xs text-slate-500 mt-1">${[x.sisaSec != null ? 'Sisa ' + fmtTime(x.sisaSec) : '', x.tambahan ? '+' + x.tambahan + ' mnt' : ''].filter(Boolean).join(' - ')}</div>` : ''}</td>
-    <td class="text-slate-400">${x.online ? 'Online' : fmtAgo(x.seenAgo)}</td>
+    <td><span class="badge ${cls}">${esc(x.status)}</span>${(x.sisaSec != null || x.tambahan) ? `<div class="text-xs text-slate-500 mt-1">${[x.sisaSec != null ? 'Sisa ' + fmtTime(x.sisaSec) : '', x.tambahan ? '+' + x.tambahan + ' mnt' : ''].filter(Boolean).join(' - ')}</div>` : ''}</td>
     <td class="text-right whitespace-nowrap">${x.status === 'Terkunci' ? `<button class="btn btn-ghost btn-sm" data-un="${esc(x.idUjian)}|${esc(x.nomor)}">${icon('lock-open', 'w-4 h-4')} Buka kunci</button> ` : ''}<button class="btn btn-ghost btn-sm" data-tw="${esc(x.idUjian)}|${esc(x.nomor)}" title="Tambah waktu">${icon('timer-reset', 'w-4 h-4')} Waktu</button></td></tr>`;
-  }).join('') : `<tr><td colspan="7" class="text-center text-slate-500 py-8">${all.length ? 'Tidak ada peserta yang cocok dengan pencarian atau filter ini.' : 'Belum ada peserta yang memulai ujian.'}</td></tr>`;
+  }).join('') : `<tr><td colspan="6" class="text-center text-slate-500 py-8">${all.length ? 'Tidak ada peserta yang cocok dengan pencarian atau filter ini.' : 'Belum ada peserta yang memulai ujian.'}</td></tr>`;
   paint();
   body.querySelectorAll('[data-tw]').forEach(b => b.onclick = async () => {
     const [idUjian, nomor] = b.dataset.tw.split('|'), x = A.logs.find(v => v.idUjian === idUjian && v.nomor === nomor); if (!x) return;
@@ -938,11 +933,9 @@ function drawLogs() {
     try { await api('adminUnlock', { token: S.token, idUjian, nomor }); toast('Kunci dibuka', 'ok'); loadLogs(); } catch (e) { toast(e.message, 'err'); }
   });
 }
-const fmtAgo = s => s == null || s > 86400 * 30 ? '-' : s < 60 ? s + ' dtk lalu' : s < 3600 ? Math.floor(s / 60) + ' mnt lalu' : Math.floor(s / 3600) + ' jam lalu';
 
 /* ======================================================================
- *  MODE DEMO (aktif jika API_URL kosong) - meniru perilaku Code.gs
- *  Akun demo: siswa 1001 / siswa123 (SMA Nusantara); admin / admin123
+ *  MODE DEMO (aktif jika API_URL kosong)
  * ====================================================================== */
 const demoDefault = () => ({
   schools: ['SMA Nusantara', 'SMK Nusantara Jaya'],
@@ -956,7 +949,7 @@ const D = JSON.parse(localStorage.getItem('cbt_demo') || 'null') || demoDefault(
 const dsave = () => localStorage.setItem('cbt_demo', JSON.stringify(D));
 function demoApi(a, p) { return new Promise((ok, no) => setTimeout(() => { try { ok(demoRun(a, p)); } catch (e) { no(e); } }, 220)); }
 function demoRun(a, p) {
-  const dMs = s => s ? new Date(s).getTime() : null;                       // demo: jadwal dibaca dalam zona waktu browser
+  const dMs = s => s ? new Date(s).getTime() : null;
   const dState = (e, now = Date.now()) => calcState({ status: e.status, mulaiMs: dMs(e.mulai), selesaiMs: dMs(e.selesai) }, now);
   const dPub = e => ({ id: e.id, sekolah: e.sekolah, nama: e.nama, batas: e.batas, durasi: e.durasi, status: e.status, state: dState(e), mulaiMs: dMs(e.mulai), selesaiMs: dMs(e.selesai), perluToken: !!e.token, kelas: e.kelas || '' });
   const dFull = e => ({ ...e, mulai: e.mulai || '', selesai: e.selesai || '', token: e.token || '', ...dPub(e) });
@@ -976,8 +969,8 @@ function demoRun(a, p) {
   const log = (id, no) => D.logs.find(l => l.idUjian === id && l.nomor === no);
   const exam = id => D.exams.find(x => x.id === id);
   const rem = (l, e) => { const sel = dMs(e.selesai); const end = !l.extra && sel != null && sel < l.endAt ? sel : l.endAt; return Math.max(0, Math.floor((end - Date.now()) / 1000)); };
-  const state = (l, e) => { if (l.status === 'Sedang Mengerjakan' && rem(l, e) <= 0) l.status = 'Selesai (Waktu Habis)'; l.seen = Date.now(); dsave();
-    return { status: l.status, violations: l.pelanggaran, remainingSec: rem(l, e), batas: e.batas, examActive: e.status === 'Aktif' }; };
+  const state = (l, e) => { if (l.status === 'Sedang Mengerjakan' && rem(l, e) <= 0) l.status = 'Selesai (Waktu Habis)'; dsave();
+    return { status: l.status, violations: l.pelanggaran, remainingSec: rem(l, e), batas: e.batas }; };
   switch (a) {
     case 'ping': return { ok: true };
     case 'schools': return { schools: D.schools };
@@ -996,11 +989,10 @@ function demoRun(a, p) {
         if (e.token && !String(p.tokenUjian || '').trim()) throw new Error('Token ujian diperlukan.');
         if (e.token && String(e.token).toUpperCase() !== String(p.tokenUjian || '').trim().toUpperCase()) throw new Error('Token ujian salah.');
         const cap = dMs(e.selesai) == null ? Infinity : dMs(e.selesai);
-        l = { idUjian: e.id, sekolah: s.sekolah, nomor: s.nomor, nama: s.nama, kelas: s.kelas, pelanggaran: 0, status: 'Sedang Mengerjakan', terakhir: '', endAt: Math.min(Date.now() + e.durasi * 60000, cap), seen: Date.now() }; D.logs.push(l);
+        l = { idUjian: e.id, sekolah: s.sekolah, nomor: s.nomor, nama: s.nama, kelas: s.kelas, pelanggaran: 0, status: 'Sedang Mengerjakan', terakhir: '', endAt: Math.min(Date.now() + e.durasi * 60000, cap) }; D.logs.push(l);
       }
       const r = state(l, e); r.exam = { id: e.id, nama: e.nama, sekolah: e.sekolah, durasi: e.durasi }; if (r.status === 'Sedang Mengerjakan') r.link = normForm(e.link); return r; }
-    case 'heartbeat': { const s = sUser(), e = exam(p.idUjian), l = e && log(e.id, s.nomor); if (!l) throw new Error('Sesi ujian tidak ditemukan.');
-      if (l.status === 'Sedang Mengerjakan' && (p.clientViolations || 0) > l.pelanggaran) { l.pelanggaran = p.clientViolations; if (l.pelanggaran >= e.batas) l.status = 'Terkunci'; } return state(l, e); }
+    case 'checkStatus': { const s = sUser(), e = exam(p.idUjian), l = e && log(e.id, s.nomor); if (!l) throw new Error('Sesi ujian tidak ditemukan.'); return state(l, e); }
     case 'violation': { const s = sUser(), e = exam(p.idUjian), l = e && log(e.id, s.nomor); if (!l) throw new Error('Sesi ujian tidak ditemukan.');
       if (l.status === 'Sedang Mengerjakan') { l.pelanggaran = Math.max(l.pelanggaran + 1, p.clientViolations || 0); l.terakhir = p.type; if (l.pelanggaran >= e.batas) l.status = 'Terkunci'; } return state(l, e); }
     case 'finish': { const s = sUser(), e = exam(p.idUjian), l = e && log(e.id, s.nomor); if (l && l.status === 'Sedang Mengerjakan') l.status = p.reason === 'timeout' ? 'Selesai (Waktu Habis)' : 'Selesai'; dsave(); return { status: l && l.status }; }
@@ -1015,7 +1007,7 @@ function demoRun(a, p) {
       const rec = { id: x.id || 'UJ-' + Math.random().toString(36).slice(2, 6).toUpperCase(), sekolah: x.sekolah, nama: x.nama, link: normForm(x.link), batas: Math.max(1, x.batas | 0), durasi: Math.max(1, x.durasi | 0), status: x.status, mulai: x.mulai || '', selesai: x.selesai || '', token, kelas: String(x.kelas || '').trim() };
       const i = D.exams.findIndex(e => e.id === rec.id); i >= 0 ? D.exams[i] = rec : D.exams.push(rec); dsave(); return { id: rec.id, exams: D.exams.map(dFull) }; }
     case 'adminDeleteExam': admin(); D.exams = D.exams.filter(e => e.id !== p.id); dsave(); return { exams: D.exams.map(dFull) };
-    case 'adminGetLogs': admin(); return { logs: D.logs.filter(l => !p.idUjian || l.idUjian === p.idUjian).map(l => ({ ...l, online: Date.now() - l.seen < 30000, seenAgo: Math.round((Date.now() - l.seen) / 1000), sisaSec: l.status === 'Sedang Mengerjakan' ? rem(l, exam(l.idUjian) || {}) : null, tambahan: l.extra || 0 })) };
+    case 'adminGetLogs': admin(); return { logs: D.logs.filter(l => !p.idUjian || l.idUjian === p.idUjian).map(l => ({ ...l, sisaSec: l.status === 'Sedang Mengerjakan' ? rem(l, exam(l.idUjian) || {}) : null, tambahan: l.extra || 0 })) };
     case 'adminAddTime': { admin(); const l = log(p.idUjian, p.nomor), e = l && exam(l.idUjian); if (!l || !e) throw new Error('Data peserta tidak ditemukan.');
       const m = parseInt(p.menit, 10); if (!(m >= 1 && m <= 240)) throw new Error('Tambahan waktu harus 1 sampai 240 menit.');
       const newEnd = Math.max(Date.now() + rem(l, e) * 1000, Date.now()) + m * 60000; l.endAt = newEnd; l.extra = (l.extra || 0) + m;
